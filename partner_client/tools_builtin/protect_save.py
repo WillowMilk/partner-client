@@ -176,6 +176,58 @@ def _build_canonical_header(
     return header + body.lstrip()
 
 
+class ProtectError(OSError):
+    """Base class for protect_save failures.
+
+    Subclasses OSError so every existing `except OSError` caller still
+    catches it; the message always names what landed and what did not,
+    because a protect claimed and not landed is worse than no protect
+    (Quire audit, 2026-12-05).
+    """
+
+
+class ProtectWriteError(ProtectError):
+    """One of the two writes failed. `landed` names the files that did land."""
+
+    def __init__(self, message: str, landed: list[Path]):
+        super().__init__(message)
+        self.landed = landed
+
+
+class ProtectVerifyError(ProtectError):
+    """Both writes returned, but a read-back did not match what was written."""
+
+    def __init__(self, message: str, mismatched: list[Path]):
+        super().__init__(message)
+        self.mismatched = mismatched
+
+
+def _count_lone_surrogates(text: str) -> int:
+    return sum(1 for ch in text if 0xD800 <= ord(ch) <= 0xDFFF)
+
+
+def _utf8_safe(text: str) -> tuple[str, int]:
+    """Return (text, replaced_count): the text as it will be encoded.
+
+    A substrate can emit lone surrogates (tokenizer artifacts). Writing them
+    strictly raises UnicodeEncodeError (a ValueError, NOT an OSError) and
+    would have escaped the dispatch handler and killed the turn. Replacing
+    them with U+FFFD lets the protect land; the count is DECLARED in the
+    result so the alteration is never silent.
+    """
+    try:
+        text.encode("utf-8")
+        return text, 0
+    except UnicodeEncodeError:
+        # str.encode(..., "replace") would substitute "?" — a glyph that could
+        # pass for the author's own. U+FFFD is unmistakably a replacement.
+        n = _count_lone_surrogates(text)
+        cleaned = "".join(
+            "\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text
+        )
+        return cleaned, n
+
+
 _MAX_DIFF_LINES = 40
 
 
@@ -201,8 +253,10 @@ def save(
     mid-write leaves either the previous file intact or the new one
     fully present, never half-written.
 
-    Raises OSError on any IO failure - the caller handles surfacing the
-    error to the operator and the partner.
+    Raises ProtectWriteError (an OSError) if either write fails - the message
+    names what landed - and ProtectVerifyError (an OSError) if the read-back
+    of either file does not match what was written. The caller surfaces the
+    message to the operator and the partner verbatim.
     """
     when = date or datetime.now()
     date_str = when.strftime("%Y-%m-%d")
@@ -223,16 +277,62 @@ def save(
         except (OSError, UnicodeDecodeError):
             old_text = None
 
-    _atomic_write(active_path, full_text)
-    _atomic_write(dated_path, full_text)
+    full_text, replaced = _utf8_safe(full_text)
+
+    # Write both. If the second write fails, the first HAS landed: say so.
+    # A result that reads "failed" while the active file was replaced is a
+    # lie in the other direction.
+    landed: list[Path] = []
+    for target in (active_path, dated_path):
+        try:
+            _atomic_write(target, full_text)
+        except OSError as e:
+            which = "active" if target is active_path else "dated archive"
+            landed_desc = (
+                ", ".join(str(x) for x in landed) if landed else "nothing"
+            )
+            raise ProtectWriteError(
+                f"Protect did not fully land. The {which} write failed: {e}. "
+                f"Landed: {landed_desc}. Not landed: {target}.",
+                landed=landed,
+            ) from e
+        landed.append(target)
+
+    # Read-back: a protect claimed is a protect landed. Compare the bytes on
+    # disk with the bytes we meant to write, for BOTH files.
+    expected = full_text.encode("utf-8")
+    mismatched: list[Path] = []
+    for target in (active_path, dated_path):
+        try:
+            if target.read_bytes() != expected:
+                mismatched.append(target)
+        except OSError:
+            mismatched.append(target)
+    if mismatched:
+        raise ProtectVerifyError(
+            "Protect read-back FAILED: the file(s) on disk do not match what "
+            "was written: " + ", ".join(str(x) for x in mismatched)
+            + f". Expected {len(expected):,} bytes. Treat this protect as NOT "
+            "landed and call protect_save again.",
+            mismatched=mismatched,
+        )
 
     # Build the result message.
     summary = (
         f"Wrote MOSAIC protected-context file pair "
         f"({len(full_text):,} chars total including canonical header):\n"
         f"  active:  {active_path}\n"
-        f"  archive: {dated_path}"
+        f"  archive: {dated_path}\n"
+        f"  read-back verified: both files match what was written "
+        f"({len(expected):,} bytes each)"
     )
+    if replaced:
+        summary += (
+            f"\n  NOTE: {replaced} character(s) could not be encoded as UTF-8 "
+            f"(lone surrogates — tokenizer artifacts) and were replaced with "
+            f"U+FFFD before writing. The protect LANDED; the replacement is "
+            f"declared here so nothing is silent."
+        )
 
     if not pre_existing or old_text is None:
         return active_path, dated_path, summary + "\n\n(active file is new — no prior version to diff against)"
@@ -269,8 +369,19 @@ def _atomic_write(path: Path, text: str) -> None:
     """
     tmp = path.with_suffix(path.suffix + ".tmp")
     try:
-        tmp.write_text(text, encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())  # the bytes are on the platter before the rename
         os.replace(str(tmp), str(path))
+        try:  # the rename itself, durable (best-effort: not every FS allows it)
+            dfd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
     except Exception:
         try:
             tmp.unlink()
