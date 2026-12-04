@@ -30,6 +30,46 @@ log = logging.getLogger(__name__)
 _SESSION_NUM_MARKER_PREFIX = "[SESSION NUM:"
 
 
+def _message_chars(m: dict[str, Any]) -> int:
+    """Size of one message's content in characters (tool content may be a list)."""
+    c = m.get("content", "")
+    if isinstance(c, str):
+        return len(c)
+    try:
+        return len(json.dumps(c, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return len(str(c))
+
+
+def _bound_chat_by_chars(
+    messages: list[dict[str, Any]],
+    max_chars: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Drop the oldest user/assistant pairs until the chat fits in `max_chars`.
+
+    Applied after _truncate_to_recent_pairs. A pair count bounds nothing when
+    the room has fewer pairs than keep_pairs, or when single tool results weigh
+    tens of KB (2026-12-04: a 25-turn room, 149k tokens, prefill cancelled at
+    twenty minutes). System messages are always kept and never counted; the
+    last pair is never dropped, however heavy. max_chars <= 0 disables.
+
+    Returns (bounded_messages, dropped_count).
+    """
+    if max_chars <= 0:
+        return messages, 0
+    system_msgs = [m for m in messages if m.get("role") == "system"]
+    chat_msgs = [m for m in messages if m.get("role") != "system"]
+    dropped = 0
+    while sum(_message_chars(m) for m in chat_msgs) > max_chars:
+        # find the start of the next pair (the next user message after index 0)
+        nxt = next((i for i in range(1, len(chat_msgs)) if chat_msgs[i].get("role") == "user"), None)
+        if nxt is None:
+            break  # one pair left: keep it whole
+        dropped += nxt
+        chat_msgs = chat_msgs[nxt:]
+    return system_msgs + chat_msgs, dropped
+
+
 def _truncate_to_recent_pairs(
     messages: list[dict[str, Any]],
     keep_pairs: int,
@@ -248,13 +288,21 @@ class Session:
             archive_path = self._archive_current(existing, keep_current=True)
             keep_pairs = self.config.wake_bundle.resume_keep_pairs
             truncated, dropped_count = _truncate_to_recent_pairs(existing, keep_pairs)
+            # Then the weight bound: pairs are not a size (12-04 finding).
+            max_chars = getattr(self.config.wake_bundle, "resume_max_chars", 0)
+            if not isinstance(max_chars, int) or isinstance(max_chars, bool):
+                max_chars = 0  # a mocked or missing config disables the bound
+            truncated, dropped_more = _bound_chat_by_chars(truncated, max_chars)
+            dropped_count += dropped_more
+            # Tell the partner how many pairs ACTUALLY ride, not the setting.
+            kept_pairs = sum(1 for m in truncated if m.get("role") == "user") or keep_pairs
 
             # Insert reorientation marker right after the existing system block,
             # before the kept chat messages, so the partner sees it as context
             # explaining the truncated state of her live memory.
             reorientation = _build_reorientation_message(
                 archive_path=archive_path,
-                keep_pairs=keep_pairs,
+                keep_pairs=kept_pairs,
                 dropped_count=dropped_count,
             )
             # Split into system + chat to insert the marker cleanly

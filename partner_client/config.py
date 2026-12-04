@@ -131,6 +131,15 @@ class WakeBundleConfig:
     # snapshot; only the live context is bounded. Set to 0 to disable
     # truncation entirely (the [t] option won't appear in the prompt).
     resume_keep_pairs: int = 30
+    # Weight bound for the truncated resume (2026-12-04 finding): a pair count
+    # alone bounds nothing when the room has fewer pairs than keep_pairs, or
+    # when the pairs are heavy — four inbox listings of 42-47 KB each made a
+    # 25-turn room weigh ~149k tokens, and the engine's prefill ran past the
+    # client's limit. After the pair cut, the oldest pairs keep dropping until
+    # the kept chat fits in this many characters. System messages are always
+    # kept; never fewer than one pair. ~3.6 chars/token, so 120_000 ≈ 33k
+    # tokens of chat. 0 disables the bound.
+    resume_max_chars: int = 120_000
     # Pre-warm on startup: fire a minimal inference call before the first
     # prompt opens, so the model is in VRAM by the time the operator types.
     # Trades ~30s-3min visible startup time for avoiding the same cost
