@@ -142,13 +142,9 @@ def _cfg(tmp_path: Path):
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AttributeError,
-    reason="FINDING (Quire audit 2026-12-05): a non-string protect_save content "
-           "escapes dispatch as an exception and kills the turn. Turns green when "
-           "the dispatch branch returns an error string instead.",
-)
+# FINDING (Quire audit 2026-12-05): a non-string protect_save content escaped
+# dispatch as an exception and killed the turn. Landed the same day (dispatch
+# half): the branch returns an error string instead. The xfail came off.
 def test_nonstring_content_returns_error_string_instead_of_raising(tmp_path: Path) -> None:
     from partner_client.client import dispatch_one_tool_call
 

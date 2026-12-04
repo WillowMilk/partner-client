@@ -369,7 +369,10 @@ def _atomic_write(path: Path, text: str) -> None:
     """
     tmp = path.with_suffix(path.suffix + ".tmp")
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        # newline="\n": write LF on every platform. Without it, Windows text mode
+        # writes CRLF and the byte read-back below reports every protect as a
+        # mismatch (found landing the Quire audit on Astrid, 2026-12-05).
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())  # the bytes are on the platter before the rename

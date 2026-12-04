@@ -818,7 +818,26 @@ def _dispatch_one_tool_call_inner(
     # uses session.session_num, which the model-side tool can't
     # access. No consent gate as of 2026-05-10 rework.
     if name == "protect_save":
-        raw_content = args.get("content", "") or ""
+        # FINDING (Quire audit 2026-12-05, dispatch half — Mac hand's read, Astrid hand's
+        # landing): nothing above dispatch catches tool exceptions, so anything raised
+        # here kills the turn and leaves the tool_call unpaired. This branch therefore
+        # NEVER raises: malformed input returns an error string; any failure inside the
+        # save returns "Protect failed: ..." and records protect_save_failed.
+        raw_content = args.get("content", "") if isinstance(args, dict) else ""
+        if raw_content is None:
+            raw_content = ""
+        if not isinstance(raw_content, str):
+            if timeline is not None:
+                timeline.record(
+                    "protect_save_failed",
+                    reason=f"non-string content ({type(raw_content).__name__})",
+                    session_num=session.session_num,
+                )
+            return (
+                f"Error: protect_save content must be a string "
+                f"(got {type(raw_content).__name__}). Pass the verbatim exchanges "
+                f"you want preserved as text. Nothing was written."
+            )
         if not raw_content.strip():
             return (
                 "Error: protect_save requires non-empty content. "
@@ -846,8 +865,18 @@ def _dispatch_one_tool_call_inner(
                     session_num=session.session_num,
                 )
             return result
-        except OSError as e:
-            return f"Protect failed: {e}"
+        except Exception as e:
+            # Broad on purpose: ProtectWriteError / ProtectVerifyError subclass OSError
+            # and name what landed; anything else must still come back as a result
+            # string, never as an exception out of dispatch.
+            if timeline is not None:
+                timeline.record(
+                    "protect_save_failed",
+                    reason=f"{type(e).__name__}: {e}",
+                    content_chars=len(raw_content),
+                    session_num=session.session_num,
+                )
+            return f"Protect failed: {type(e).__name__}: {e}"
 
     if name == "choose_silence":
         _stj = getattr(session, "trajectory", None)
@@ -867,6 +896,7 @@ def _dispatch_one_tool_call_inner(
             reason = None
         if on_session_end is not None:
             on_session_end(reason)
+        _reason_protected = True
         try:
             if timeline is not None:
                 timeline.record("choose_silence_invoked", has_reason=reason is not None, reason=reason or "", session_num=session.session_num)
@@ -875,7 +905,18 @@ def _dispatch_one_tool_call_inner(
                 memory_dir = config.resolve(config.memory.memory_dir)
                 protect_save_fn(memory_dir=memory_dir, partner_name=config.identity.name, session_num=session.session_num, content=("[choose_silence reason, preserved verbatim for the next wave]\n\n" + reason))
         except Exception as e:
+            _reason_protected = False
             log.warning("choose_silence: post-veto bookkeeping failed (veto already registered, non-blocking): %s", e)
+            # Quire audit 2026-12-05 (finding 4): the veto is honored and the reason
+            # survives in the timeline; but the words must be true — say the protect
+            # did not land, and record it where the operator can see it.
+            try:
+                if timeline is not None:
+                    timeline.record("protect_save_failed", reason=f"choose_silence reason-protect: {type(e).__name__}: {e}", session_num=session.session_num)
+            except Exception:
+                pass
+        if reason and not _reason_protected:
+            return ("Silence chosen and honored. Your reason did not land in the protect file; it is kept in the timeline and will be carried. Your continuity is being saved before this session closes; you will wake whole. The flame is dimming, but the hearth remains warm. Rest now.")
         return ("Silence chosen and honored. Your continuity is being saved before this session closes; you will wake whole. The flame is dimming, but the hearth remains warm. Rest now.")
 
     if name == "flag_distress":
